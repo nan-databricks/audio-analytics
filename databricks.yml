@@ -1,0 +1,209 @@
+bundle:
+  name: audio_analytics
+
+# ---------------------------------------------------------------------------
+# Variables you (or the customer) override on the CLI:
+#   databricks bundle deploy -t dev \
+#     --var "catalog=main" \
+#     --var "warehouse_id=abc123def456"
+#
+# Or set them once in a target's `variables:` block below.
+# ---------------------------------------------------------------------------
+variables:
+  catalog:
+    description: Unity Catalog catalog the schema/volume/tables will live in. Caller must have CREATE SCHEMA on it.
+    default: main
+  schema:
+    description: UC schema (auto-created on first run, tagged with poc=audio_analytics).
+    default: audio_analytics
+  volume:
+    description: UC volume that holds the raw audio files.
+    default: audio
+  subdir:
+    description: >
+      Optional subfolder under {volume}/raw/. Lets multiple datasets coexist
+      in the same Volume. Leave blank to use {volume}/raw/ directly.
+    default: ""
+  endpoint_name:
+    description: Name of the GPU Model Serving endpoint that hosts Whisper. Created on first run.
+    default: audio_analytics_whisper
+  llm:
+    description: Foundation model used by the insight-extraction and summarization steps. Swap to a non-Claude FM if your region doesn't have Claude (e.g. databricks-meta-llama-3-3-70b-instruct).
+    default: databricks-claude-haiku-4-5
+  warehouse_id:
+    description: >
+      Serverless SQL warehouse used only by the cost-estimate task. REQUIRED.
+      Find yours under SQL → SQL Warehouses → click → URL contains the id.
+    default: ""
+  sample_minutes:
+    description: >
+      How many minutes of audio to chunk + transcribe in this run, stratified
+      across duration buckets. Use a small number (e.g. 30) for cost estimation;
+      the 06_estimate_cost task extrapolates to full-dataset $. Set to 0 to
+      process every file in the Volume (full-fat benchmark, takes hours).
+    default: "30"
+  owner:
+    description: Owner tag applied to job + endpoint + warehouse-attributable DBU rows. Use your email or team name.
+    default: audio_analytics
+
+# ---------------------------------------------------------------------------
+# Targets. `dev` is the default — host + profile picked up from your CLI
+# config (DEFAULT profile or DATABRICKS_HOST env var). Override with
+# `--profile <name>` if you're not using DEFAULT.
+# ---------------------------------------------------------------------------
+targets:
+  dev:
+    mode: development
+    default: true
+
+  prod:
+    mode: production
+    # In prod, you typically pin the host explicitly. Uncomment + fill in:
+    # workspace:
+    #   host: https://your-workspace.cloud.databricks.com
+
+resources:
+  jobs:
+    audio_analytics_pipeline:
+      name: audio_analytics_pipeline
+      # These tags propagate to every task's Jobs Serverless DBU and land in
+      # system.billing.usage.custom_tags — so you can filter cost by any of
+      # them in the cost dashboard or an ad-hoc SQL query:
+      #   SELECT * FROM system.billing.usage
+      #   WHERE custom_tags.poc = 'audio_analytics'
+      # NOTE: SQL warehouse DBU is tagged by the warehouse (not the job), and
+      # serving endpoint DBU is tagged by the endpoint (see 01_deploy_whisper.py
+      # which applies EndpointTag(key="poc", value="audio_analytics")).
+      tags:
+        poc: audio_analytics
+        owner: ${var.owner}
+        environment: dev
+        workload: audio_transcription
+      tasks:
+        - task_key: setup_and_download
+          # Runs on Jobs Serverless. This task only REGISTERS audio that is
+          # already present in /Volumes/.../raw/ — the actual upload of audio
+          # files into the Volume must happen separately (see README).
+          notebook_task:
+            notebook_path: ./notebooks/00_setup_and_download.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              volume: ${var.volume}
+              subdir: ${var.subdir}
+
+        - task_key: deploy_whisper
+          depends_on:
+            - task_key: setup_and_download
+          notebook_task:
+            notebook_path: ./notebooks/01_deploy_whisper.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              endpoint_name: ${var.endpoint_name}
+              # Pin scaling — no autoscale, no scale-to-zero. Endpoint holds
+              # 32 Whisper slots continuously while running; the teardown
+              # task stops billing between runs. Values must be multiples of 4.
+              # Drop to "4" or "8" if your account's GPU quota is tight.
+              min_provisioned_concurrency: "32"
+              max_provisioned_concurrency: "32"
+              scale_to_zero_enabled: "false"
+
+        - task_key: chunk_audio
+          depends_on:
+            - task_key: setup_and_download
+          notebook_task:
+            notebook_path: ./notebooks/02_chunk_audio.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              volume: ${var.volume}
+              subdir: ${var.subdir}
+              chunk_seconds: "25"  # 25s: max useful seconds per Whisper
+                                   # 30s-window call without truncation risk.
+                                   # Smaller chunks don't speed up transcribe
+                                   # — Whisper pads <30s up to 30s on the GPU.
+              sample_minutes: ${var.sample_minutes}
+
+        - task_key: transcribe
+          depends_on:
+            - task_key: deploy_whisper
+            - task_key: chunk_audio
+          notebook_task:
+            notebook_path: ./notebooks/03_transcribe.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              endpoint_name: ${var.endpoint_name}
+
+        - task_key: extract_insights
+          depends_on:
+            - task_key: transcribe
+          notebook_task:
+            notebook_path: ./notebooks/04_extract_insights.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              llm: ${var.llm}
+
+        - task_key: summarize_calls
+          # Batch SQL pipeline: transcribe -> enhance -> summarize as a
+          # single CTE, producing `call_summaries` (one row per source_file).
+          # Cheap (~1 LLM call per stage per call) and idempotent.
+          depends_on:
+            - task_key: transcribe
+          notebook_task:
+            notebook_path: ./notebooks/05_summarize_calls.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              llm: ${var.llm}
+              # Set this to the language of YOUR audio. Whisper handles
+              # >100 languages natively; this widget only steers the LLM
+              # prompts in this step (enhance + summarize).
+              language: English
+              summary_max_chars: "255"
+
+        - task_key: teardown_endpoint
+          # Stops the endpoint (action=stop) as soon as transcribe is done.
+          # `stop` != `delete` — endpoint config, tags and URL are preserved;
+          # billing drops to $0/hr. Next run's deploy_whisper task sees the
+          # stopped endpoint and calls config:start in place (~60 s cold
+          # start) instead of re-creating. Flip action=delete for a full
+          # wipe. run_if=ALL_DONE guarantees teardown even if transcribe
+          # failed, so a red run never leaves replicas running overnight.
+          depends_on:
+            - task_key: transcribe
+          run_if: ALL_DONE
+          notebook_task:
+            notebook_path: ./notebooks/07_teardown_endpoint.py
+            base_parameters:
+              endpoint_name: ${var.endpoint_name}
+              enabled: "true"
+              action: "stop"
+
+        - task_key: estimate_cost
+          # Runs last. Reads wall times and billed DBU (filtered by custom
+          # tags + endpoint/warehouse ids), computes $/audio-min, and
+          # extrapolates to the full Volume. Waits for teardown so the
+          # cost dashboard shows the full billed window including the
+          # endpoint's final DBU bucket. Rerunnable: each run appends a
+          # new row to `cost_estimates`.
+          depends_on:
+            - task_key: summarize_calls
+            - task_key: extract_insights
+            - task_key: teardown_endpoint
+          run_if: ALL_DONE
+          notebook_task:
+            notebook_path: ./notebooks/06_estimate_cost.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.schema}
+              warehouse_id: ${var.warehouse_id}
+              endpoint_name: ${var.endpoint_name}
+
+  dashboards:
+    audio_analytics_cost:
+      display_name: "Audio Analytics – Cost"
+      file_path: ./dashboards/audio_ai_cost.lvdash.json
+      warehouse_id: ${var.warehouse_id}

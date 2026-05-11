@@ -1,0 +1,322 @@
+{
+  "datasets": [
+    {
+      "name": "ds_total",
+      "displayName": "POC totals",
+      "queryLines": [
+        "WITH usage AS ( ",
+        "  SELECT u.usage_quantity, u.usage_date, u.sku_name, lp.pricing.default AS unit_price ",
+        "  FROM system.billing.usage u ",
+        "  LEFT JOIN system.billing.list_prices lp ",
+        "    ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name ",
+        "   AND u.usage_start_time >= lp.price_start_time ",
+        "   AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time) ",
+        "  WHERE u.custom_tags['poc'] = 'audio_analytics' ",
+        "    AND u.usage_date >= date_sub(current_date(), 30) ",
+        ") ",
+        "SELECT ",
+        "  ROUND(SUM(usage_quantity), 2)              AS total_dbus, ",
+        "  ROUND(SUM(usage_quantity * unit_price), 2) AS total_dollars ",
+        "FROM usage"
+      ]
+    },
+    {
+      "name": "ds_by_stage",
+      "displayName": "Cost by stage",
+      "queryLines": [
+        "WITH usage AS ( ",
+        "  SELECT u.usage_quantity, u.sku_name, lp.pricing.default AS unit_price ",
+        "  FROM system.billing.usage u ",
+        "  LEFT JOIN system.billing.list_prices lp ",
+        "    ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name ",
+        "   AND u.usage_start_time >= lp.price_start_time ",
+        "   AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time) ",
+        "  WHERE u.custom_tags['poc'] = 'audio_analytics' ",
+        "    AND u.usage_date >= date_sub(current_date(), 30) ",
+        ") ",
+        "SELECT ",
+        "  CASE ",
+        "    WHEN sku_name LIKE '%SERVERLESS_REAL_TIME_INFERENCE%GPU%' THEN '02 Transcribe (Whisper GPU)' ",
+        "    WHEN sku_name LIKE '%JOBS_SERVERLESS%'                    THEN '00+01 Job tasks' ",
+        "    WHEN sku_name LIKE '%SQL_SERVERLESS%'                     THEN '02+03 SQL warehouse + AI funcs' ",
+        "    WHEN sku_name LIKE '%STORAGE%'                            THEN 'Storage' ",
+        "    ELSE 'Other' ",
+        "  END AS stage, ",
+        "  ROUND(SUM(usage_quantity), 2)              AS dbus, ",
+        "  ROUND(SUM(usage_quantity * unit_price), 2) AS dollars ",
+        "FROM usage ",
+        "GROUP BY stage ",
+        "ORDER BY dollars DESC"
+      ]
+    },
+    {
+      "name": "ds_by_sku",
+      "displayName": "Cost by SKU",
+      "queryLines": [
+        "WITH usage AS ( ",
+        "  SELECT u.usage_quantity, u.sku_name, lp.pricing.default AS unit_price ",
+        "  FROM system.billing.usage u ",
+        "  LEFT JOIN system.billing.list_prices lp ",
+        "    ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name ",
+        "   AND u.usage_start_time >= lp.price_start_time ",
+        "   AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time) ",
+        "  WHERE u.custom_tags['poc'] = 'audio_analytics' ",
+        "    AND u.usage_date >= date_sub(current_date(), 30) ",
+        ") ",
+        "SELECT ",
+        "  sku_name, ",
+        "  ROUND(SUM(usage_quantity), 2)              AS dbus, ",
+        "  ROUND(SUM(usage_quantity * unit_price), 2) AS dollars ",
+        "FROM usage ",
+        "GROUP BY sku_name ",
+        "ORDER BY dollars DESC"
+      ]
+    },
+    {
+      "name": "ds_daily",
+      "displayName": "Daily cost trend",
+      "queryLines": [
+        "WITH usage AS ( ",
+        "  SELECT u.usage_quantity, u.usage_date, u.sku_name, lp.pricing.default AS unit_price ",
+        "  FROM system.billing.usage u ",
+        "  LEFT JOIN system.billing.list_prices lp ",
+        "    ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name ",
+        "   AND u.usage_start_time >= lp.price_start_time ",
+        "   AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time) ",
+        "  WHERE u.custom_tags['poc'] = 'audio_analytics' ",
+        "    AND u.usage_date >= date_sub(current_date(), 30) ",
+        ") ",
+        "SELECT ",
+        "  usage_date, ",
+        "  CASE ",
+        "    WHEN sku_name LIKE '%SERVERLESS_REAL_TIME_INFERENCE%' THEN 'Model Serving' ",
+        "    WHEN sku_name LIKE '%JOBS_SERVERLESS%'                THEN 'Jobs Serverless' ",
+        "    WHEN sku_name LIKE '%SQL_SERVERLESS%'                 THEN 'SQL Serverless' ",
+        "    WHEN sku_name LIKE '%STORAGE%'                        THEN 'Storage' ",
+        "    ELSE 'Other' ",
+        "  END AS category, ",
+        "  ROUND(SUM(usage_quantity * unit_price), 2) AS dollars ",
+        "FROM usage ",
+        "GROUP BY usage_date, category ",
+        "ORDER BY usage_date"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "page_main",
+      "displayName": "Audio AI POC – Cost",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": ["## Audio AI POC – Cost"]
+            }
+          },
+          "position": {"x": 0, "y": 0, "width": 6, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "subtitle",
+            "multilineTextboxSpec": {
+              "lines": ["DBUs and $ from `system.billing.usage` filtered by tag `poc=audio_analytics`. Last 30 days."]
+            }
+          },
+          "position": {"x": 0, "y": 1, "width": 6, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "kpi_dollars",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_total",
+                "fields": [{"name": "total_dollars", "expression": "`total_dollars`"}],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_dollars",
+                  "displayName": "Total $",
+                  "format": {"type": "number-currency", "currencyCode": "USD", "decimalPlaces": {"type": "max", "places": 2}}
+                }
+              },
+              "frame": {"showTitle": true, "title": "Total $ (POC)"}
+            }
+          },
+          "position": {"x": 0, "y": 2, "width": 3, "height": 3}
+        },
+        {
+          "widget": {
+            "name": "kpi_dbus",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_total",
+                "fields": [{"name": "total_dbus", "expression": "`total_dbus`"}],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_dbus",
+                  "displayName": "Total DBUs",
+                  "format": {"type": "number-plain", "decimalPlaces": {"type": "max", "places": 2}}
+                }
+              },
+              "frame": {"showTitle": true, "title": "Total DBUs (POC)"}
+            }
+          },
+          "position": {"x": 3, "y": 2, "width": 3, "height": 3}
+        },
+        {
+          "widget": {
+            "name": "stage_header",
+            "multilineTextboxSpec": {
+              "lines": ["### Cost by stage"]
+            }
+          },
+          "position": {"x": 0, "y": 5, "width": 6, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "by_stage_bar",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_by_stage",
+                "fields": [
+                  {"name": "stage", "expression": "`stage`"},
+                  {"name": "dollars", "expression": "`dollars`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {"fieldName": "dollars", "scale": {"type": "quantitative"}, "displayName": "$"},
+                "y": {"fieldName": "stage", "scale": {"type": "categorical"}, "displayName": "Stage"}
+              },
+              "frame": {"showTitle": true, "title": "Cost by stage ($)"}
+            }
+          },
+          "position": {"x": 0, "y": 6, "width": 3, "height": 6}
+        },
+        {
+          "widget": {
+            "name": "by_stage_pie",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_by_stage",
+                "fields": [
+                  {"name": "stage", "expression": "`stage`"},
+                  {"name": "dollars", "expression": "`dollars`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "pie",
+              "encodings": {
+                "angle": {"fieldName": "dollars", "scale": {"type": "quantitative"}, "displayName": "$"},
+                "color": {"fieldName": "stage", "scale": {"type": "categorical"}, "displayName": "Stage"}
+              },
+              "frame": {"showTitle": true, "title": "Share of cost"}
+            }
+          },
+          "position": {"x": 3, "y": 6, "width": 3, "height": 6}
+        },
+        {
+          "widget": {
+            "name": "trend_header",
+            "multilineTextboxSpec": {
+              "lines": ["### Daily $ trend (catch endpoints left running)"]
+            }
+          },
+          "position": {"x": 0, "y": 12, "width": 6, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "daily_line",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_daily",
+                "fields": [
+                  {"name": "usage_date", "expression": "`usage_date`"},
+                  {"name": "category", "expression": "`category`"},
+                  {"name": "dollars", "expression": "`dollars`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {"fieldName": "usage_date", "scale": {"type": "temporal"}, "displayName": "Date"},
+                "y": {"fieldName": "dollars", "scale": {"type": "quantitative"}, "displayName": "$"},
+                "color": {"fieldName": "category", "scale": {"type": "categorical"}, "displayName": "Category"}
+              },
+              "frame": {"showTitle": true, "title": "Daily $ by category"}
+            }
+          },
+          "position": {"x": 0, "y": 13, "width": 6, "height": 6}
+        },
+        {
+          "widget": {
+            "name": "sku_header",
+            "multilineTextboxSpec": {
+              "lines": ["### Detailed SKU breakdown"]
+            }
+          },
+          "position": {"x": 0, "y": 19, "width": 6, "height": 1}
+        },
+        {
+          "widget": {
+            "name": "sku_table",
+            "queries": [{
+              "name": "main_query",
+              "query": {
+                "datasetName": "ds_by_sku",
+                "fields": [
+                  {"name": "sku_name", "expression": "`sku_name`"},
+                  {"name": "dbus", "expression": "`dbus`"},
+                  {"name": "dollars", "expression": "`dollars`"}
+                ],
+                "disaggregated": true
+              }
+            }],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {"fieldName": "sku_name", "displayName": "SKU"},
+                  {"fieldName": "dbus",    "displayName": "DBUs", "numberFormat": "0.00"},
+                  {"fieldName": "dollars", "displayName": "$",    "numberFormat": "0.00"}
+                ]
+              },
+              "frame": {"showTitle": true, "title": "Cost by SKU"}
+            }
+          },
+          "position": {"x": 0, "y": 20, "width": 6, "height": 6}
+        }
+      ]
+    }
+  ],
+  "uiSettings": {"theme": {"widgetHeaderAlignment": "ALIGNMENT_UNSPECIFIED"}}
+}
